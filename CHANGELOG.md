@@ -1,6 +1,7 @@
 ## 2.1.0 (#unreleased)
 
 - Feature [#468](https://github.com/SimformSolutionsPvtLtd/audio_waveforms/pull/468) - Add macOS support
+- Fixed [#397](https://github.com/SimformSolutionsPvtLtd/audio_waveforms/issues/397) - iOS crash in `WaveformExtractor.extractWaveform` due to an uncaught native `NSException` from `AVAudioFile` for malformed/incompatible audio files
 
 ## 2.0.2
 

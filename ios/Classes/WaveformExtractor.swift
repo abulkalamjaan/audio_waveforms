@@ -28,12 +28,24 @@ public class WaveformExtractor {
     public init(url: URL, flutterResult: @escaping FlutterResult, channel: FlutterMethodChannel) throws {
         result = flutterResult
         self.flutterChannel = channel
+
+        // AVAudioFile's initializer can raise a raw NSException for certain
+        // malformed/incompatible files (rather than throwing a catchable
+        // Swift Error), which would otherwise crash the whole process.
+        // ExceptionCatcher bridges Objective-C's @try/@catch so this is
+        // handled as a normal, recoverable failure instead.
         do {
-            audioFile = try AVAudioFile(forReading: url)
+            try ExceptionCatcher.catchException {
+                self.audioFile = try? AVAudioFile(forReading: url)
+            }
         } catch {
             audioFile = nil
             result(FlutterError(code: Constants.audioWaveforms, message: error.localizedDescription, details: "Couldn't initialise AVAudioFile from \(url.absoluteString)"))
+            return
+        }
 
+        if audioFile == nil {
+            result(FlutterError(code: Constants.audioWaveforms, message: "Couldn't initialise AVAudioFile", details: "Couldn't initialise AVAudioFile from \(url.absoluteString)"))
         }
     }
 
@@ -49,19 +61,44 @@ public class WaveformExtractor {
         onExtractionComplete: ([Float]?) -> Void
     ) async -> Void {
         guard let audioFile = audioFile else { return }
-        
+
         /// Prevent division by zero, + minimum resolution
         let samplesPerPixel = max(1, samplesPerPixel ?? 100)
-        let currentFrame = audioFile.framePosition
-        let totalFrames = AVAudioFrameCount(audioFile.length)
+
+        // AVAudioFile's framePosition/length/processingFormat getters can raise a
+        // raw NSException for a file whose header parsed successfully but whose
+        // sample table / format description is invalid (e.g. an Android-recorded
+        // .m4a that wasn't cleanly finalized before upload). Swift's try/catch
+        // cannot intercept this, so it's routed through ExceptionCatcher to avoid
+        // crashing the whole process.
+        var currentFrame: AVAudioFramePosition = 0
+        var totalFrames: AVAudioFrameCount = 0
+        var processingFormat: AVAudioFormat!
+        do {
+            try ExceptionCatcher.catchException {
+                currentFrame = audioFile.framePosition
+                totalFrames = AVAudioFrameCount(audioFile.length)
+                processingFormat = audioFile.processingFormat
+            }
+        } catch {
+            sendErrorToFlutter(
+                message: "Couldn't read audio file properties. \(error.localizedDescription)",
+                details: "The audio file's format or sample table may be invalid"
+            )
+            return
+        }
+
         var framesPerBuffer = totalFrames / AVAudioFrameCount(samplesPerPixel)
-        
+
         guard let rmsBuffer = AVAudioPCMBuffer(
-            pcmFormat: audioFile.processingFormat,
+            pcmFormat: processingFormat,
             frameCapacity: framesPerBuffer
-        ) else { return }
-        
-        let channelCount = Int(audioFile.processingFormat.channelCount)
+        ) else {
+            sendErrorToFlutter(message: "Couldn't allocate buffer for waveform extraction")
+            return
+        }
+
+        let channelCount = Int(processingFormat.channelCount)
         let waveformStorage = WaveformStorage(
             channelCount: channelCount,
             size: samplesPerPixel
@@ -88,22 +125,32 @@ public class WaveformExtractor {
         
         for i in startIndex..<endIndex {
             if abortGetWaveformData {
-                audioFile.framePosition = currentFrame
+                // Best-effort: restore playback position, but a cancellation
+                // shouldn't fail just because the position reset itself raised
+                // an exception.
+                try? ExceptionCatcher.catchException {
+                    audioFile.framePosition = currentFrame
+                }
                 abortGetWaveformData = false
                 return
             }
-            
+
             do {
-                audioFile.framePosition = startFrame
+                try ExceptionCatcher.catchException {
+                    audioFile.framePosition = startFrame
+                }
                 try audioFile.read(into: rmsBuffer, frameCount: framesPerBuffer)
             } catch {
                 sendErrorToFlutter(
-                    message: "Couldn't read buffer. \(error.localizedDescription)"
+                    message: "Couldn't seek or read buffer. \(error.localizedDescription)"
                 )
                 return
             }
-            
-            guard let floatData = rmsBuffer.floatChannelData else { return }
+
+            guard let floatData = rmsBuffer.floatChannelData else {
+                sendErrorToFlutter(message: "Couldn't read channel data from buffer")
+                return
+            }
             
             for channel in 0..<channelCount {
                 /// Calculating RMS(Root mean square)
@@ -131,7 +178,12 @@ public class WaveformExtractor {
             }
         }
         
-        audioFile.framePosition = currentFrame
+        // Best-effort: extraction already succeeded (data below is already
+        // computed), so don't discard the result just because restoring the
+        // playback position failed.
+        try? ExceptionCatcher.catchException {
+            audioFile.framePosition = currentFrame
+        }
         let waveformData = await waveformStorage.getData()
         let data = getChannelMean(data: waveformData)
         onExtractionComplete(data);

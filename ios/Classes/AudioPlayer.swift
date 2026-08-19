@@ -28,22 +28,34 @@ class AudioPlayer: NSObject, AVAudioPlayerDelegate {
                 result(FlutterError(code: Constants.audioWaveforms, message: "Failed to initialise Url from provided audio file", details: "If path contains `file://` try removing it"))
                 return
             }
+            stopPlayer()
+            player = nil
+
+            // AVAudioPlayer's initializer can raise a raw NSException for
+            // certain malformed/incompatible files (rather than throwing a
+            // catchable Swift Error), which would otherwise crash the whole
+            // process. ExceptionCatcher bridges Objective-C's @try/@catch so
+            // this is handled as a normal, recoverable failure instead.
             do {
-                stopPlayer()
-                player = nil
-                player = try AVAudioPlayer(contentsOf: audioUrl!)
-                do {
-                    if overrideAudioSession {
-                        try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
-                        try AVAudioSession.sharedInstance().setActive(true)
-                    }
-                } catch {
-                    result(FlutterError(code: Constants.audioWaveforms, message: "Couldn't set audio session.", details: error.localizedDescription))
-                    return
+                try ExceptionCatcher.catchException {
+                    self.player = try? AVAudioPlayer(contentsOf: audioUrl!)
                 }
-                
             } catch {
                 result(FlutterError(code: Constants.audioWaveforms, message: "Failed to prepare player", details: error.localizedDescription))
+                return
+            }
+            if player == nil {
+                result(FlutterError(code: Constants.audioWaveforms, message: "Failed to prepare player", details: "AVAudioPlayer could not be created from the provided file"))
+                return
+            }
+
+            do {
+                if overrideAudioSession {
+                    try AVAudioSession.sharedInstance().setCategory(.playback, mode: .default)
+                    try AVAudioSession.sharedInstance().setActive(true)
+                }
+            } catch {
+                result(FlutterError(code: Constants.audioWaveforms, message: "Couldn't set audio session.", details: error.localizedDescription))
                 return
             }
             player?.enableRate = true
